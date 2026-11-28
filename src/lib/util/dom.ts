@@ -136,9 +136,8 @@ const applyIconContent = (
  * Sets an icon or emoji for an HTMLElement based on the specified icon name and color.
  * The function manipulates the specified node inline.
  *
- * 内存中没有该图标时会异步按需解析（磁盘缓存 → 图标包），解析完成后若节点仍挂在文档中则填充。
- * Icons missing from memory are resolved on demand; the node is filled once resolved,
- * provided it is still attached to the document.
+ * 内存中没有该图标时会异步按需解析；未挂载的预览也可填充，与同步路径一致。
+ * Resolve missing icons on demand, including detached previews, just like the synchronous path.
  *
  * @param plugin Instance of the IconizePlugin.
  * @param iconName Name of the icon or emoji to add.
@@ -183,7 +182,9 @@ const setIconForNode = (
     resolver
       .resolve(iconName, { persist: options.persist ?? true })
       .then((icon) => {
-        if (!icon || !node.isConnected) {
+        // 容器可能还在离屏构建，是否失效由请求身份判断，不能用挂载状态判断。
+        // Containers may still be built off-document; request identity determines validity.
+        if (!icon) {
           return;
         }
         // 节点可能已被复用去显示另一个图标——异步结果晚到时不能覆盖它。

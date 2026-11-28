@@ -204,6 +204,39 @@ describe('setIconForNode', () => {
     node.remove();
   });
 
+  it('renders lazy previews before their container is attached', async () => {
+    getSvgFromLoadedIcon.mockReset().mockReturnValue(undefined);
+    plugin.iconResolver = {
+      find: () => true,
+      resolve: vi.fn().mockResolvedValue({ svgElement: '<svg></svg>' }),
+    };
+    const container = document.createElement('div');
+    const node = document.createElement('div');
+    container.append(node);
+    dom.setIconForNode(plugin, 'IbTest', node, {
+      persist: false,
+      shouldApplyAllStyles: false,
+    });
+    await Promise.resolve();
+    expect(node.querySelector('svg')).not.toBeNull();
+    document.body.append(container);
+    expect(node.querySelector('svg')?.isConnected).toBe(true);
+    container.remove();
+  });
+
+  it('does not revive a cleared detached preview after resolution', async () => {
+    getSvgFromLoadedIcon.mockReset().mockReturnValue(undefined);
+    plugin.iconResolver = {
+      find: () => true,
+      resolve: vi.fn().mockResolvedValue({ svgElement: '<svg></svg>' }),
+    };
+    const node = document.createElement('div');
+    dom.setIconForNode(plugin, 'IbTest', node, { shouldApplyAllStyles: false });
+    dom.clearIconIdentity(node);
+    await Promise.resolve();
+    expect(node.childNodes).toHaveLength(0);
+  });
+
   it('clears the previous icon color when the next request has none', () => {
     getSvgFromLoadedIcon.mockReset().mockReturnValue('<svg></svg>');
     const node = document.createElement('div');
