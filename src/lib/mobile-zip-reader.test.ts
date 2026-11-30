@@ -21,22 +21,32 @@ function fixture() {
     {
       'icons/heart.svg': strToU8('<svg><path d="M1 1"/></svg>'),
       padding: new Uint8Array(128 * 1024),
+      'icons/star.svg': strToU8('<svg><circle r="1"/></svg>'),
     },
     { level: 0 },
   );
   const stat = { type: 'file', size: bytes.length, mtime: 1, ctime: 1 };
   const files = new Map<string, string>();
+  const binaryFiles = new Map<string, ArrayBuffer>();
   const adapter = {
-    stat: vi.fn(async (path: string) =>
-      path.endsWith('.locators.json')
-        ? files.has(path)
+    stat: vi.fn(async (path: string) => {
+      if (path.endsWith('.locators.json'))
+        return files.has(path)
           ? { ...stat, size: files.get(path)!.length }
-          : null
-        : { ...stat },
-    ),
+          : null;
+      if (path.endsWith('.dirent.bin'))
+        return binaryFiles.has(path)
+          ? { ...stat, size: binaryFiles.get(path)!.byteLength }
+          : null;
+      return { ...stat };
+    }),
     read: vi.fn(async (path: string) => files.get(path)),
     write: vi.fn(async (path: string, text: string) => {
       files.set(path, text);
+    }),
+    readBinary: vi.fn(async (path: string) => binaryFiles.get(path)),
+    writeBinary: vi.fn(async (path: string, data: ArrayBuffer) => {
+      binaryFiles.set(path, data);
     }),
     getResourcePath: () => 'http://localhost/_capacitor_file_/vault/icons.zip',
   } as unknown as DataAdapter;
@@ -51,7 +61,7 @@ function fixture() {
     });
   });
   vi.stubGlobal('fetch', fetchRange);
-  return { bytes, stat, adapter, fetchRange, files };
+  return { bytes, stat, adapter, fetchRange, files, binaryFiles };
 }
 
 describe('mobile ZIP range reader', () => {
@@ -112,6 +122,37 @@ describe('mobile ZIP range reader', () => {
           .split('-')
           .map(Number);
         expect(end - start + 1).toBeLessThan(100);
+      }
+    } finally {
+      second.dispose();
+    }
+  });
+
+  it('reopens an unseen icon from the persisted directory snapshot', async () => {
+    const f = fixture();
+    const first = new ZipSource(f.adapter, 'icons.zip');
+    expect(await first.readEntry('icons/heart.svg')).toContain('<svg>');
+    await (first as unknown as { snapshotWrite: Promise<void> }).snapshotWrite;
+    first.dispose();
+    expect(f.binaryFiles.has('icons.zip.dirent.bin')).toBe(true);
+    f.fetchRange.mockClear();
+    // 换一个从未读过、也没有旁路偏移的条目，只能靠快照还原目录。
+    // Read an entry that was never cached, so only the snapshot can supply its offset.
+    const second = new ZipSource(f.adapter, 'icons.zip');
+    try {
+      expect(await second.readEntry('icons/star.svg')).toContain('<svg>');
+      // 快照还原不读归档：只剩 1 字节能力探测、文件头与压缩内容。
+      // Restoring from the snapshot reads no archive bytes beyond the probe and the entry.
+      expect(f.fetchRange.mock.calls.length).toBeLessThanOrEqual(5);
+      for (const [, options] of f.fetchRange.mock.calls) {
+        const [start, end] = (
+          options.headers as Record<string, string>
+        ).Range.slice(6)
+          .split('-')
+          .map(Number);
+        // 只允许开头那一次 1 字节探测，不允许从 0 开始的目录扫描窗口。
+        // Only the one-byte probe may start at zero; no directory window may.
+        if (start === 0) expect(end).toBe(0);
       }
     } finally {
       second.dispose();

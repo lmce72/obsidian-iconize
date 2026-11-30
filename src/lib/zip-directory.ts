@@ -41,14 +41,22 @@ function hashName(name: string): number {
  * Compact ZIP/ZIP64 directory: about 35 MiB per million entries, without retained
  * name strings or per-entry objects. Hash collisions are verified against local names.
  */
+/** 目录快照文件头；布局变化必须同时提升版本号。 / Snapshot header; bump the version with any layout change. */
+const SNAPSHOT_MAGIC = [0x49, 0x5a, 0x44, 0x52, 0x53, 0x4e, 0x41, 0x50]; // "IZDRSNAP"
+const SNAPSHOT_VERSION = 1;
+const SNAPSHOT_HEADER = 64;
+const SNAPSHOT_MAX_ENTRIES = 4_000_000;
+/** 每条固定 28 字节：8 偏移 + 5×4 元数据；桶表另算。 / 28 bytes per entry plus the bucket table. */
+const SNAPSHOT_ENTRY_BYTES = 28;
+
 export class ZipDirectory {
-  private offsets: Float64Array;
-  private sizes: Uint32Array;
-  private originalSizes: Uint32Array;
-  private methodsAndFlags: Uint32Array;
-  private hashes: Uint32Array;
-  private checksums: Uint32Array;
-  private buckets: Uint32Array;
+  private offsets!: Float64Array;
+  private sizes!: Uint32Array;
+  private originalSizes!: Uint32Array;
+  private methodsAndFlags!: Uint32Array;
+  private hashes!: Uint32Array;
+  private checksums!: Uint32Array;
+  private buckets!: Uint32Array;
   private collectedNames: string[] | null = null;
   private used = 0;
 
@@ -57,7 +65,9 @@ export class ZipDirectory {
     private readonly centralOffset: number,
     private readonly centralSize: number,
     private readonly count: number,
+    allocate = true,
   ) {
+    if (!allocate) return;
     this.offsets = new Float64Array(count);
     this.sizes = new Uint32Array(count);
     this.originalSizes = new Uint32Array(count);
@@ -67,6 +77,159 @@ export class ZipDirectory {
     let capacity = 1;
     while (capacity < count * 1.5) capacity *= 2;
     this.buckets = new Uint32Array(capacity);
+  }
+
+  /**
+   * 把已解析的目录写成紧凑二进制快照，下次会话直接还原，不必重扫中央目录。
+   * Serialize the parsed directory so a later session can skip the central-directory scan.
+   *
+   * 只由扫描得到的目录调用；快照不保存名称，因此无法替代 `listEntries`。
+   * Only scanned directories can be serialized; names are not stored, so listing still scans.
+   *
+   * @param archiveSize 归档字节数，用于失效判断 / archive size for invalidation
+   * @param archiveMtime 归档修改时间，用于失效判断 / archive mtime for invalidation
+   */
+  snapshotBytes(archiveSize: number, archiveMtime: number): Uint8Array | null {
+    const used = this.used;
+    if (!used || used > SNAPSHOT_MAX_ENTRIES) return null;
+    const buckets = this.buckets.length;
+    const length = SNAPSHOT_HEADER + used * SNAPSHOT_ENTRY_BYTES + buckets * 4;
+    const bytes = new Uint8Array(length);
+    for (let i = 0; i < SNAPSHOT_MAGIC.length; i++)
+      bytes[i] = SNAPSHOT_MAGIC[i];
+    const view = new DataView(bytes.buffer);
+    view.setUint16(8, SNAPSHOT_VERSION, true);
+    view.setUint16(10, 0, true);
+    view.setUint32(12, buckets, true);
+    view.setFloat64(16, archiveSize, true);
+    view.setFloat64(24, archiveMtime, true);
+    view.setFloat64(32, used, true);
+    view.setFloat64(40, this.centralOffset, true);
+    view.setFloat64(48, this.centralSize, true);
+    new Float64Array(bytes.buffer, SNAPSHOT_HEADER, used).set(
+      this.offsets.subarray(0, used),
+    );
+    const integerStart = SNAPSHOT_HEADER + used * 8;
+    const integerViews = [
+      this.sizes,
+      this.originalSizes,
+      this.methodsAndFlags,
+      this.hashes,
+      this.checksums,
+    ];
+    for (let i = 0; i < integerViews.length; i++)
+      new Uint32Array(bytes.buffer, integerStart + i * used * 4, used).set(
+        integerViews[i].subarray(0, used),
+      );
+    new Uint32Array(bytes.buffer, integerStart + used * 20, buckets).set(
+      this.buckets,
+    );
+    return bytes;
+  }
+
+  /**
+   * 从快照还原目录；任何不一致都返回 null，让调用方回退到扫描。
+   * Restore a directory from a snapshot; any inconsistency returns null so the caller rescans.
+   *
+   * @param bytes 快照文件内容 / snapshot file contents
+   * @param reader 归档的按范围读取器 / range reader for the archive
+   * @param archiveSize 当前归档字节数 / current archive size
+   * @param archiveMtime 当前归档修改时间 / current archive mtime
+   */
+  static fromSnapshot(
+    bytes: Uint8Array,
+    reader: ZipReader,
+    archiveSize: number,
+    archiveMtime: number,
+  ): ZipDirectory | null {
+    if (bytes.byteLength < SNAPSHOT_HEADER) return null;
+    for (let i = 0; i < SNAPSHOT_MAGIC.length; i++)
+      if (bytes[i] !== SNAPSHOT_MAGIC[i]) return null;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (
+      view.getUint16(8, true) !== SNAPSHOT_VERSION ||
+      view.getUint16(10, true) !== 0
+    )
+      return null;
+    const bucketCount = view.getUint32(12, true);
+    const used = view.getFloat64(32, true);
+    const centralOffset = view.getFloat64(40, true);
+    const centralSize = view.getFloat64(48, true);
+    if (
+      view.getFloat64(16, true) !== archiveSize ||
+      view.getFloat64(24, true) !== archiveMtime ||
+      !Number.isSafeInteger(used) ||
+      used <= 0 ||
+      used > SNAPSHOT_MAX_ENTRIES ||
+      !Number.isSafeInteger(centralOffset) ||
+      !Number.isSafeInteger(centralSize) ||
+      centralOffset < 0 ||
+      centralSize < 0 ||
+      centralOffset + centralSize > archiveSize
+    )
+      return null;
+    // 桶表容量必须是 2 的幂且不弱于每条目一桶，否则掩码查找会死循环或漏项。
+    // The bucket table must be a power of two at least as large as the entry count.
+    if (
+      bucketCount < used ||
+      (bucketCount & (bucketCount - 1)) !== 0 ||
+      bucketCount > 1 << 24
+    )
+      return null;
+    const expected =
+      SNAPSHOT_HEADER + used * SNAPSHOT_ENTRY_BYTES + bucketCount * 4;
+    if (bytes.byteLength !== expected) return null;
+    // 一次性缓冲区按 8 字节对齐后直接建视图，避免再复制几十兆。
+    // Build views directly on the aligned buffer instead of copying tens of megabytes.
+    const base = bytes.byteOffset;
+    if (base % 8 !== 0) return null;
+    const directory = new ZipDirectory(
+      reader,
+      centralOffset,
+      centralSize,
+      used,
+      false,
+    );
+    directory.offsets = new Float64Array(
+      bytes.buffer,
+      base + SNAPSHOT_HEADER,
+      used,
+    );
+    const integerStart = SNAPSHOT_HEADER + used * 8;
+    directory.sizes = new Uint32Array(bytes.buffer, base + integerStart, used);
+    directory.originalSizes = new Uint32Array(
+      bytes.buffer,
+      base + integerStart + used * 4,
+      used,
+    );
+    directory.methodsAndFlags = new Uint32Array(
+      bytes.buffer,
+      base + integerStart + used * 8,
+      used,
+    );
+    directory.hashes = new Uint32Array(
+      bytes.buffer,
+      base + integerStart + used * 12,
+      used,
+    );
+    directory.checksums = new Uint32Array(
+      bytes.buffer,
+      base + integerStart + used * 16,
+      used,
+    );
+    directory.buckets = new Uint32Array(
+      bytes.buffer,
+      base + integerStart + used * 20,
+      bucketCount,
+    );
+    directory.used = used;
+    // 偏移越界说明快照与归档不再是同一版本。 / An out-of-range offset means the snapshot is stale.
+    for (let i = 0; i < used; i++) {
+      const offset = directory.offsets[i];
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset >= archiveSize)
+        return null;
+    }
+    return directory;
   }
 
   get entryCount(): number {

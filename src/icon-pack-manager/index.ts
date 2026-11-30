@@ -506,7 +506,7 @@ export class IconPackManager {
         (await adapter.exists(`${this.path}/${name}`)))
     )
       throw new Error('A custom folder pack with this name already exists');
-    const stagedSource = new ZipSource(adapter, stagedPath, extraPath);
+    const stagedSource = new ZipSource(adapter, stagedPath, extraPath, false);
     const iconPack = new IconPack(
       this.plugin,
       name,

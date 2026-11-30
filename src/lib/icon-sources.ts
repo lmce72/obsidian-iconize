@@ -94,12 +94,74 @@ export class ZipSource implements IconSource {
   private locationsLoaded: Promise<void> | null = null;
   private locationFingerprint: { size: number; mtime: number } | null = null;
   private locationTimer: number | null = null;
+  private snapshotWrite: Promise<void> | null = null;
 
   constructor(
     private readonly adapter: DataAdapter,
     private readonly zipPath: string,
     private readonly extraPath = '',
+    /** 临时归档（导入暂存）不必生成快照。 / Skip snapshots for short-lived staging archives. */
+    private readonly snapshotEnabled = true,
   ) {}
+
+  /**
+   * 归档目录快照路径。放在归档旁，和 `.locators.json` 同一约定。
+   * Snapshot path next to the archive, following the `.locators.json` convention.
+   */
+  private get snapshotPath(): string {
+    return `${this.zipPath}.dirent.bin`;
+  }
+
+  /** 有快照就还原，省掉整轮中央目录扫描；任何异常都回退到扫描。
+   * Restore from a snapshot when possible; any failure falls back to scanning. */
+  private async loadSnapshot(reader: ZipReader): Promise<ZipDirectory | null> {
+    if (!this.snapshotEnabled) return null;
+    try {
+      const stat = await this.adapter.stat(this.snapshotPath);
+      if (!stat || stat.size < 64) return null;
+      const archive = await this.adapter.stat(this.zipPath);
+      if (!archive || archive.size !== reader.size) return null;
+      const bytes = new Uint8Array(
+        await this.adapter.readBinary(this.snapshotPath),
+      );
+      if (this.closed) return null;
+      return ZipDirectory.fromSnapshot(
+        bytes,
+        reader,
+        archive.size,
+        archive.mtime,
+      );
+    } catch (error) {
+      logger.warn(
+        'Could not load ZIP directory snapshot; rescanning the archive',
+        undefined,
+        error,
+      );
+      return null;
+    }
+  }
+
+  /** 扫描完成后异步落盘；写失败只影响下次启动速度。 / Persist after a scan; failures only cost a future scan. */
+  private saveSnapshot(directory: ZipDirectory): void {
+    if (!this.snapshotEnabled || this.snapshotWrite) return;
+    const generation = this.generation;
+    const pending = (async () => {
+      const stat = await this.adapter.stat(this.zipPath);
+      if (!stat || this.closed || generation !== this.generation) return;
+      const bytes = directory.snapshotBytes(stat.size, stat.mtime);
+      if (!bytes) return;
+      await this.adapter.writeBinary(
+        this.snapshotPath,
+        bytes.buffer as ArrayBuffer,
+      );
+    })().catch((error: unknown) => {
+      logger.warn('Could not save ZIP directory snapshot', undefined, error);
+    });
+    this.snapshotWrite = pending;
+    void pending.finally(() => {
+      if (this.snapshotWrite === pending) this.snapshotWrite = null;
+    });
+  }
 
   private getRangeReader(): Promise<ZipReader | null> {
     if (!this.rangeReader) {
@@ -232,16 +294,25 @@ export class ZipSource implements IconSource {
     const pending = archiveOpenGate.run(async () => {
       if (this.closed) throw new Error('ZIP source is closed');
       const reader = await this.getRangeReader();
-      const directory = reader
-        ? await ZipDirectory.openReader(
-            { ...reader, cancelled: () => this.closed },
-            collectNames,
-          )
-        : await ZipDirectory.open(
-            new Uint8Array(await this.adapter.readBinary(this.zipPath)),
-            collectNames,
-            () => this.closed,
-          );
+      // 快照不含名称，只有不列举时才能替代扫描。
+      // Snapshots hold no names, so only a non-listing open may use one.
+      let directory =
+        reader && !collectNames
+          ? await this.loadSnapshot({ ...reader, cancelled: () => this.closed })
+          : null;
+      if (!directory) {
+        directory = reader
+          ? await ZipDirectory.openReader(
+              { ...reader, cancelled: () => this.closed },
+              collectNames,
+            )
+          : await ZipDirectory.open(
+              new Uint8Array(await this.adapter.readBinary(this.zipPath)),
+              collectNames,
+              () => this.closed,
+            );
+        this.saveSnapshot(directory);
+      }
       if (!collectNames && generation === this.generation)
         keepArchive(this, directory);
       return directory;
