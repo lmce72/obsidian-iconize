@@ -50,6 +50,14 @@ in `src/`, not in the installed bundle. `pnpm dev` watches and rebuilds locally.
 
 ## Enhanced icon workflows
 
+Version 2.16.0 adds an optional AI icon assistant. It works with any OpenAI- or Anthropic-compatible endpoint: enter only the API URL, model and key, and the client tries both wire protocols and keeps whichever answers, so there is no protocol dropdown to configure. On Obsidian 1.11.4 and later the key is kept in Obsidian's keychain; older versions keep it in device-local app storage, never in `data.json`. Keys are per device and are not synced. The assistant sends only the folder paths, icon IDs and the search description to the endpoint you enter; the plugin has no telemetry. See [AI icon assistant](docs/development/2026-11-23-ai-icon-assistant.md).
+
+The AI folder command asks for the single most probable icon for each folder, retries the unresolved folders once for the closest available icon, and keeps whatever is still uncertain in a deferred queue that can be processed later or resolved with the normal picker. The icon picker gains an AI button (plus an opt-in automatic mode) that expands a one-sentence description into search keywords and orders the local results by relevance, highest first.
+
+The model can be loaded from the API URL: "获取模型 / Fetch models" lists `/v1/models` (and `/models` for gateways such as DeepSeek) with both wire protocols and fills a select menu; manual entry remains available. AI settings save automatically on input, show a Saved/Save failed status, and include a "Save now" button.
+
+Every AI request that returns a result has a Stop control: folder generation, picker keyword expansion, model listing and the connection test. DeepSeek's default high-effort thinking is disabled for these short tasks, which cut the measured connection test to about 0.9 s and a one-folder run to about 0.6 s. The picker shows a spinning Lucide loader beside the Stop button instead of spinning the star.
+
 Version 2.15.8 keeps modal action footers visible while the content scrolls. The icon-details, icon-filter, embed-format and converter dialogs now pin their action row to the bottom of the visible content, so Back/Close/Apply/Convert no longer require scrolling to the end.
 
 Version 2.15.7 improves the picker's search and adds an inspect workflow. Relevance now handles reordered words and compact forms, so `codex logos` ranks `LogosCodex` highly; fuzzy search reaches reversed/compact spellings such as `codexlogos`. The picker shows the path's current icon at the left of the search box; clicking it offers the Iconize tag (`:LiCog:`) or the native ID without the pack prefix (`Cog`) for copying. A new command, "Browse icon IDs, tags and embed forms", opens the picker with color selection disabled: choosing an icon shows a details view with copyable code blocks for the icon, native/full ID, Iconize tag, SVG element, Base64 image and file reference. "Back" returns to the search; "Close" closes both.
