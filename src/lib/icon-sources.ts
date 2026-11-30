@@ -7,12 +7,17 @@
  * names rather than bytes, and only icons actually used get decompressed.
  */
 
-import { ZipDirectory } from './zip-directory';
+import {
+  ZipDirectory,
+  type ZipEntryLocation,
+  type ZipReader,
+} from './zip-directory';
 import { DataAdapter, Platform } from 'obsidian';
 import { logger } from './logger';
 import { ZipCache, ZipOpenGate } from './zip-cache';
 import {
   createDesktopZipReader,
+  createMobileZipReader,
   ZipSourceChangedError,
 } from './zip-range-reader';
 import { yieldToMain } from './task-scheduler';
@@ -83,12 +88,137 @@ export class ZipSource implements IconSource {
   private listing: Promise<RawEntry[]> | null = null;
   private generation = 0;
   private closed = false;
+  private rangeReader: Promise<ZipReader | null> | null = null;
+  private locations = new Map<string, ZipEntryLocation>();
+  private locationChars = 0;
+  private locationsLoaded: Promise<void> | null = null;
+  private locationFingerprint: { size: number; mtime: number } | null = null;
+  private locationTimer: number | null = null;
 
   constructor(
     private readonly adapter: DataAdapter,
     private readonly zipPath: string,
     private readonly extraPath = '',
   ) {}
+
+  private getRangeReader(): Promise<ZipReader | null> {
+    if (!this.rangeReader) {
+      const pending = (async () => {
+        const reader =
+          (await createDesktopZipReader(this.adapter, this.zipPath)) ??
+          (await createMobileZipReader(this.adapter, this.zipPath));
+        return reader ? { ...reader, cancelled: () => this.closed } : null;
+      })();
+      this.rangeReader = pending;
+      void pending.catch(() => {
+        // 一次临时读取失败不能永久禁用后续请求。 / A transient failure must not poison later requests.
+        if (this.rangeReader === pending) this.rangeReader = null;
+      });
+    }
+    return this.rangeReader;
+  }
+
+  /** 小型旁路索引只记录近期用过的偏移；归档版本变化时整体失效。
+   * A bounded sidecar stores only recently used offsets and is invalidated by source changes. */
+  private loadLocations(reader: ZipReader): Promise<void> {
+    const generation = this.generation;
+    if (!this.locationsLoaded)
+      this.locationsLoaded = (async () => {
+        const fingerprint = await this.adapter.stat(this.zipPath);
+        if (this.closed || generation !== this.generation) return;
+        if (!fingerprint || fingerprint.size !== reader.size)
+          throw new ZipSourceChangedError();
+        this.locationFingerprint = {
+          size: fingerprint.size,
+          mtime: fingerprint.mtime,
+        };
+        const cachePath = `${this.zipPath}.locators.json`;
+        try {
+          const stat = await this.adapter.stat(cachePath);
+          if (!stat || stat.size > 512 * 1024) return;
+          const data: unknown = JSON.parse(await this.adapter.read(cachePath));
+          if (this.closed || generation !== this.generation) return;
+          if (
+            !data ||
+            typeof data !== 'object' ||
+            !('version' in data) ||
+            data.version !== 1 ||
+            !('size' in data) ||
+            data.size !== fingerprint.size ||
+            !('mtime' in data) ||
+            data.mtime !== fingerprint.mtime ||
+            !('rows' in data) ||
+            !Array.isArray(data.rows) ||
+            data.rows.length > 1024
+          )
+            return;
+          for (const row of data.rows) {
+            if (
+              !Array.isArray(row) ||
+              typeof row[0] !== 'string' ||
+              row[0].length > 16384 ||
+              !Array.isArray(row[1]) ||
+              row[1].length !== 5 ||
+              !row[1].every(
+                (n: unknown) =>
+                  typeof n === 'number' && Number.isSafeInteger(n) && n >= 0,
+              ) ||
+              row[1][0] + 30 > reader.size ||
+              row[1].slice(1).some((n: number) => n > 0xffffffff)
+            )
+              continue;
+            this.rememberLocation(row[0], row[1] as ZipEntryLocation, false);
+          }
+        } catch (error) {
+          logger.warn(
+            'Could not load ZIP location cache; rebuilding on demand',
+            undefined,
+            error,
+          );
+        }
+      })();
+    return this.locationsLoaded;
+  }
+
+  private rememberLocation(
+    path: string,
+    location: ZipEntryLocation,
+    persist = true,
+  ): void {
+    if (this.locations.has(path)) this.locationChars -= path.length + 80;
+    this.locations.delete(path);
+    this.locations.set(path, location);
+    this.locationChars += path.length + 80;
+    while (this.locations.size > 1024 || this.locationChars > 160 * 1024) {
+      const oldest = this.locations.keys().next().value;
+      if (oldest === undefined) break;
+      this.locations.delete(oldest);
+      this.locationChars -= oldest.length + 80;
+    }
+    if (
+      !persist ||
+      this.locationTimer !== null ||
+      !this.locationFingerprint ||
+      this.closed
+    )
+      return;
+    const generation = this.generation;
+    this.locationTimer = window.setTimeout(() => {
+      this.locationTimer = null;
+      if (this.closed || generation !== this.generation) return;
+      const text = JSON.stringify({
+        version: 1,
+        ...this.locationFingerprint,
+        rows: [...this.locations],
+      });
+      if (text.length > 170 * 1024) return; // UTF-8 最多三倍 / Bound worst-case UTF-8 size.
+      void this.adapter
+        .write(`${this.zipPath}.locators.json`, text)
+        .catch((error) => {
+          logger.error('Could not save ZIP location cache', undefined, error);
+        });
+    }, 1000);
+  }
 
   private open(collectNames = false): Promise<ZipDirectory> {
     if (this.closed) return Promise.reject(new Error('ZIP source is closed'));
@@ -101,7 +231,7 @@ export class ZipSource implements IconSource {
     const generation = this.generation;
     const pending = archiveOpenGate.run(async () => {
       if (this.closed) throw new Error('ZIP source is closed');
-      const reader = await createDesktopZipReader(this.adapter, this.zipPath);
+      const reader = await this.getRangeReader();
       const directory = reader
         ? await ZipDirectory.openReader(
             { ...reader, cancelled: () => this.closed },
@@ -253,7 +383,47 @@ export class ZipSource implements IconSource {
    */
   public async readEntry(path: string): Promise<string | null> {
     try {
-      return await (await this.open()).read(path);
+      // 没有平台范围读取能力时保持原有打开顺序。 / Preserve fallback open ordering.
+      if (!Platform.isDesktop && !Platform.isMobile)
+        return await (await this.open()).read(path);
+      const generation = this.generation;
+      const reader = await this.getRangeReader();
+      if (this.closed || generation !== this.generation) return null;
+      if (reader) {
+        await this.loadLocations(reader);
+        if (this.closed || generation !== this.generation) return null;
+        const location = this.locations.get(path);
+        if (location) {
+          try {
+            const value = await ZipDirectory.readLocated(
+              reader,
+              path,
+              location,
+            );
+            if (value !== null) return value;
+          } catch (error) {
+            if (error instanceof ZipSourceChangedError) throw error;
+            logger.warn(
+              'Invalid ZIP location; looking up the directory',
+              undefined,
+              error,
+            );
+          }
+          this.locations.delete(path);
+        }
+      }
+      return await (
+        await this.open()
+      ).read(
+        path,
+        undefined,
+        reader
+          ? (location) => {
+              if (!this.closed && generation === this.generation)
+                this.rememberLocation(path, location);
+            }
+          : undefined,
+      );
     } catch (error) {
       if (this.closed) return null;
       if (error instanceof ZipSourceChangedError) this.dispose();
@@ -278,6 +448,13 @@ export class ZipSource implements IconSource {
 
   public dispose(): void {
     this.generation++;
+    if (this.locationTimer !== null) window.clearTimeout(this.locationTimer);
+    this.locationTimer = null;
+    this.rangeReader = null;
+    this.locations.clear();
+    this.locationChars = 0;
+    this.locationsLoaded = null;
+    this.locationFingerprint = null;
     archiveCache.delete(this);
     if (!archiveCache.residentBytes && archiveIdleTimer !== null) {
       window.clearTimeout(archiveIdleTimer);

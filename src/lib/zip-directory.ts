@@ -9,6 +9,9 @@ export interface ZipReader {
   read(offset: number, length: number): Promise<Uint8Array>;
 }
 
+/** 可持久化的单项定位信息，不含名称目录或 SVG。 / Persistable single-entry location, without catalog or SVG bytes. */
+export type ZipEntryLocation = [number, number, number, number, number];
+
 const MAX_ICON_BYTES = 8 * 1024 * 1024;
 const DIRECTORY_WINDOW = 512 * 1024;
 const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, value) => {
@@ -329,6 +332,7 @@ export class ZipDirectory {
   async readBytes(
     path: string,
     maxBytes = MAX_ICON_BYTES,
+    located?: (location: ZipEntryLocation) => void,
   ): Promise<Uint8Array | null> {
     const hash = hashName(path);
     let bucket = hash & (this.buckets.length - 1);
@@ -401,7 +405,35 @@ export class ZipDirectory {
     }
     if ((checksum ^ 0xffffffff) >>> 0 !== this.checksums[index])
       throw new Error('Invalid ZIP icon checksum');
+    located?.([
+      this.offsets[index],
+      this.sizes[index],
+      this.originalSizes[index],
+      this.methodsAndFlags[index],
+      this.checksums[index],
+    ]);
     return decoded;
+  }
+
+  /** 已知偏移时只验证并读取目标条目，复用既有解压和 CRC 校验。
+   * Reuse validation and inflation for a known offset without scanning the directory. */
+  static async readLocated(
+    reader: ZipReader,
+    path: string,
+    location: ZipEntryLocation,
+  ): Promise<string | null> {
+    const directory = new ZipDirectory(reader, 0, 0, 1);
+    const [offset, size, originalSize, flags, checksum] = location;
+    directory.used = 1;
+    directory.offsets[0] = offset;
+    directory.sizes[0] = size;
+    directory.originalSizes[0] = originalSize;
+    directory.methodsAndFlags[0] = flags;
+    directory.checksums[0] = checksum;
+    const hash = hashName(path);
+    directory.hashes[0] = hash;
+    directory.buckets[hash & (directory.buckets.length - 1)] = 1;
+    return directory.read(path);
   }
 
   /**
@@ -441,8 +473,12 @@ export class ZipDirectory {
     return selected === null ? null : this.originalSizes[selected];
   }
 
-  async read(path: string, maxBytes = MAX_ICON_BYTES): Promise<string | null> {
-    const decoded = await this.readBytes(path, maxBytes);
+  async read(
+    path: string,
+    maxBytes = MAX_ICON_BYTES,
+    located?: (location: ZipEntryLocation) => void,
+  ): Promise<string | null> {
+    const decoded = await this.readBytes(path, maxBytes, located);
     return decoded ? strFromU8(decoded) : null;
   }
 }
