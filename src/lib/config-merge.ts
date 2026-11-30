@@ -16,7 +16,22 @@ type ItemState = {
   version?: ConfigItemVersion;
   removedValue?: unknown;
 };
-const internalSettings = new Set(['configItemVersions', 'configRemovals']);
+/**
+ * 不参与配置合并的内部字段 / Internal fields excluded from config reconciliation.
+ *
+ * `aiApiKey` / `aiSecretId` 是 2.16.0 开发期误写入配置的密钥字段；正式版密钥只存本机。
+ * 从合并中排除后，磁盘上的旧值不会被合并回来，下一次保存即清除。
+ *
+ * The AI key fields were written by early 2.16.0 builds; released builds keep keys on the
+ * device. Excluding them stops a disk copy from being merged back, so the next save drops
+ * them permanently.
+ */
+const internalSettings = new Set([
+  'configItemVersions',
+  'configRemovals',
+  'aiApiKey',
+  'aiSecretId',
+]);
 const itemId = (kind: Item['kind'], name: string) => `${kind}:${name}`;
 const own = (value: ConfigData, key: string) =>
   Object.prototype.hasOwnProperty.call(value, key);
@@ -316,6 +331,21 @@ export function parseConfig(raw: string): ConfigData {
     !['data', 'svg', 'file'].includes(data.settings.iconEmbedFormat as string)
   )
     throw new Error('Invalid setting: iconEmbedFormat');
+  if (
+    Array.isArray(data.settings.aiDeferredFolders) &&
+    !data.settings.aiDeferredFolders.every(
+      (value) => typeof value === 'string' && value.length > 0,
+    )
+  )
+    throw new Error('Invalid setting: aiDeferredFolders');
+  if (
+    data.settings.aiCatalogLimit !== undefined &&
+    (typeof data.settings.aiCatalogLimit !== 'number' ||
+      !Number.isInteger(data.settings.aiCatalogLimit) ||
+      data.settings.aiCatalogLimit < 200 ||
+      data.settings.aiCatalogLimit > 2500)
+  )
+    throw new Error('AI catalog limit must be an integer from 200 to 2500');
   return data;
 }
 
@@ -433,6 +463,24 @@ export function parseConfigLenient(raw: string): LenientConfigResult {
   if (!['data', 'svg', 'file'].includes(settings.iconEmbedFormat as string)) {
     settings.iconEmbedFormat = DEFAULT_SETTINGS.iconEmbedFormat;
     warnings.push('嵌入格式无效，已恢复默认');
+  }
+  if (Array.isArray(settings.aiDeferredFolders)) {
+    const before = settings.aiDeferredFolders.length;
+    const folders = (settings.aiDeferredFolders as unknown[]).filter(
+      (value): value is string => typeof value === 'string' && value.length > 0,
+    );
+    if (folders.length !== before) warnings.push('已过滤无效的待处理文件夹');
+    settings.aiDeferredFolders = folders;
+  }
+  const catalogLimit = settings.aiCatalogLimit;
+  if (
+    typeof catalogLimit === 'number' &&
+    (!Number.isInteger(catalogLimit) ||
+      catalogLimit < 200 ||
+      catalogLimit > 2500)
+  ) {
+    settings.aiCatalogLimit = DEFAULT_SETTINGS.aiCatalogLimit;
+    warnings.push('AI 图标数量上限无效，已恢复默认');
   }
 
   put(data, 'settings', settings);

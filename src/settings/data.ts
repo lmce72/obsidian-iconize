@@ -15,6 +15,9 @@ export type LucideIconPackType = 'none' | 'custom' | 'native';
  */
 export type IconEmbedFormat = 'svg' | 'data' | 'file';
 
+/** LLM 接口协议 / LLM API protocol. */
+export type AiProvider = 'openai' | 'anthropic';
+
 export interface ExtraMarginSettings {
   /**
    * Controls the extra margin on the top of the icon.
@@ -202,6 +205,20 @@ export interface IconFolderSettings {
   useInternalPlugins?: boolean;
   /** 在 Notebook Navigator 中提供图标与菜单。 / Show icons and menu actions in Notebook Navigator. */
   notebookNavigatorEnabled: boolean;
+  // ===== AI 辅助 / AI assistance =====
+  /** 基础地址或完整端点；协议自动探测。 / Base URL or full endpoint; protocol is auto-detected. */
+  aiApiUrl: string;
+  /** 模型名称，由用户填写。 / Model name supplied by the user. */
+  aiModel: string;
+  /** 图标检索器是否默认使用语义扩展。 / Whether the picker expands queries semantically. */
+  aiSemanticSearch: boolean;
+  /** 每次发送给模型的图标数量上限。 / Upper bound of icon IDs sent to the model per run. */
+  aiCatalogLimit: number;
+  /** 上次未能确定、留待后续处理的文件夹。 / Folders deferred from the last run. */
+  aiDeferredFolders: string[];
+  // 密钥本身不进入配置：1.11.4+ 用系统密钥库，旧版本用本机应用存储。
+  // Keys never enter the config: the keychain on 1.11.4+, local app storage otherwise.
+  // ===== END AI =====
   // ===== PATCHED: 自定义配置文件目录 + Folder note 图标继承 / 双向同步 =====
   /**
    * Path of the config file that stores the plugin data (icons, rules, settings).
@@ -275,6 +292,13 @@ export const DEFAULT_SETTINGS: IconFolderSettings = {
   debugMode: false,
   useInternalPlugins: false,
   notebookNavigatorEnabled: true,
+  // ===== AI 辅助 / AI assistance =====
+  aiApiUrl: '',
+  aiModel: '',
+  aiSemanticSearch: false,
+  aiCatalogLimit: 1500,
+  aiDeferredFolders: [],
+  // ===== END AI =====
   // ===== PATCHED: 自定义配置文件目录 + Folder note 图标继承 / 双向同步 =====
   configFilePath: '.obsidian/plugins/obsidian-icon-folder/data.json',
   inheritFolderNoteIconEnabled: false,

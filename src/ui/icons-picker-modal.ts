@@ -17,6 +17,9 @@ import IconPickerFilterModal, {
   type PickerFilterState,
 } from './icon-picker-filter-modal';
 import IconDetailsModal from './icon-details-modal';
+import { aiExpandQuery } from '@app/lib/ai-icon-assistant';
+import { buildAiConfig } from '@app/lib/ai-config';
+import { isAiAborted } from '@app/lib/ai-client';
 
 const FILTER_STORAGE_KEY = 'iconize:picker-filters';
 
@@ -37,6 +40,19 @@ export default class IconsPickerModal extends SuggestModal<Icon> {
   private inspect = false;
   /** 详情弹窗打开期间抑制 SDK 关闭搜索器。 / Suppress SDK close while details are open. */
   private detailOpen = false;
+  /** AI 扩写出的关键词及对应查询 / AI keywords and the query they belong to. */
+  private aiKeywords: string[] = [];
+  private aiQuery = '';
+  private aiRequest = 0;
+  private aiPendingQuery = '';
+  private aiFailedQuery = '';
+  private aiTimer: number | null = null;
+  private aiButton?: HTMLElement;
+  private aiController: AbortController | null = null;
+  private aiBusy = false;
+  private aiStatusEl?: HTMLElement;
+  private aiStatusTextEl?: HTMLElement;
+  private readonly aiInputHandler = (): void => this.scheduleAiSearch();
   public selectedColor?: string;
   public onSelect?: (iconName: string) => void;
   public onColor?: (color: string | undefined, query: string) => void;
@@ -122,6 +138,47 @@ export default class IconsPickerModal extends SuggestModal<Icon> {
           );
         }
       }
+      // AI 放在过滤左侧，保留「过滤器紧挨颜色、换一批在颜色右侧」的原有顺序。
+      // AI sits left of the filter so the filter stays next to the color control and the
+      // shuffle stays on its right.
+      this.aiButton = toolbar.createEl('button', {
+        cls: 'iconize-picker-ai',
+        attr: {
+          type: 'button',
+          'aria-label': 'AI 语义检索 / AI semantic search',
+          title: 'AI 语义检索 / AI semantic search',
+        },
+      });
+      setIcon(this.aiButton, 'sparkles');
+      this.aiButton.addEventListener('click', () => {
+        if (this.aiBusy) this.stopAiSearch();
+        else void this.runAiSearch(true);
+      });
+      // 显式停止条：AI 请求期间显示文字与停止按钮，结束后隐藏。
+      // Explicit stop bar: text and a Stop button while the request runs, hidden afterwards.
+      const statusBar = document.createElement('div');
+      statusBar.className = 'iconize-picker-ai-status';
+      statusBar.hidden = true;
+      this.aiStatusTextEl = statusBar.createSpan({
+        cls: 'iconize-picker-ai-status-text',
+      });
+      const actions = statusBar.createSpan({
+        cls: 'iconize-picker-ai-actions',
+      });
+      // 旋转放在停止按钮外面、紧挨着它；星星本身不再转。
+      // The spinner sits just outside the Stop button; the star itself no longer spins.
+      const spinner = actions.createSpan({
+        cls: 'iconize-picker-ai-spinner',
+      });
+      setIcon(spinner, 'loader');
+      const stopButton = actions.createEl('button', {
+        cls: 'iconize-picker-ai-stop',
+        text: '停止 / Stop',
+        attr: { type: 'button', 'aria-label': '停止 AI 检索 / Stop AI search' },
+      });
+      stopButton.addEventListener('click', () => this.stopAiSearch());
+      toolbar.insertAdjacentElement('afterend', statusBar);
+      this.aiStatusEl = statusBar;
       const filterButton = toolbar.createEl('button', {
         cls: 'iconize-picker-filter',
         attr: {
@@ -233,6 +290,7 @@ export default class IconsPickerModal extends SuggestModal<Icon> {
   onOpen(): void {
     this.closed = false;
     super.onOpen();
+    this.inputEl.addEventListener('input', this.aiInputHandler);
     if (this.initialQuery) {
       this.inputEl.value = this.initialQuery;
       this.inputEl.dispatchEvent(new Event('input', { bubbles: true }));
@@ -250,6 +308,16 @@ export default class IconsPickerModal extends SuggestModal<Icon> {
     this.closedQuery = this.inputEl.value;
     this.closed = true;
     this.request++;
+    this.aiRequest++;
+    this.aiController?.abort();
+    this.aiController = null;
+    this.aiBusy = false;
+    this.hideAiStatus();
+    if (this.aiTimer !== null) {
+      window.clearTimeout(this.aiTimer);
+      this.aiTimer = null;
+    }
+    this.inputEl.removeEventListener('input', this.aiInputHandler);
     // ZIP 目录受全局预算与闲时释放控制，关闭后短暂保留以避免重新打开重复扫描。
     // Global byte/idle limits retain a short grace period instead of rescanning on every reopen.
     this.plugin.releaseModal(this);
@@ -339,6 +407,156 @@ export default class IconsPickerModal extends SuggestModal<Icon> {
     }
   }
 
+  /**
+   * 停止输入后自动扩写 / Expands the query after typing stops.
+   *
+   * 只在设置里开启自动语义检索时运行；失败过的同一查询不再自动重试，避免反复扣费。
+   * Runs only when auto semantic search is enabled; a query that failed is not retried
+   * automatically, so a broken key does not keep spending requests.
+   */
+  private scheduleAiSearch(): void {
+    if (this.aiTimer !== null) {
+      window.clearTimeout(this.aiTimer);
+      this.aiTimer = null;
+    }
+    const query = this.inputEl.value.trim();
+    if (query !== this.aiQuery) {
+      this.aiKeywords = [];
+      this.aiQuery = '';
+      this.aiButton?.removeClass('is-active');
+      this.aiButton?.setAttribute('title', 'AI 语义检索 / AI semantic search');
+    }
+    if (this.aiBusy || !this.plugin.getSettings().aiSemanticSearch) return;
+    if (
+      query.length < 3 ||
+      query === this.aiQuery ||
+      query === this.aiPendingQuery ||
+      query === this.aiFailedQuery
+    )
+      return;
+    const scheduled = query;
+    this.aiTimer = window.setTimeout(() => {
+      this.aiTimer = null;
+      if (this.inputEl.value.trim() !== scheduled) return;
+      void this.runAiSearch(false);
+    }, 1000);
+  }
+
+  /**
+   * 用 AI 扩写当前描述并按相关性重排 / Expands the current description and reranks results.
+   *
+   * 关键词只用于本地搜索：模型不直接返回图标 ID，避免虚构不存在的图标。
+   * Keywords only drive the local search; the model never returns icon IDs directly, so
+   * it cannot invent an icon that does not exist.
+   */
+  private async runAiSearch(manual: boolean): Promise<void> {
+    const query = this.inputEl.value.trim();
+    if (!query) {
+      if (manual) new Notice('请先输入一句描述 / Type a description first');
+      return;
+    }
+    if (query === this.aiQuery && this.aiKeywords.length > 0) {
+      if (manual)
+        new Notice(`AI 关键词 / Keywords: ${this.aiKeywords.join(' · ')}`);
+      return;
+    }
+    if (this.aiBusy || query === this.aiPendingQuery) return;
+    const config = buildAiConfig(this.app, this.plugin.getSettings());
+    if (!config) {
+      if (manual)
+        new Notice('Iconize：请先在设置中填写 AI 的链接、模型和密钥。');
+      return;
+    }
+
+    const request = ++this.aiRequest;
+    const controller = new AbortController();
+    this.aiController = controller;
+    this.aiBusy = true;
+    this.aiPendingQuery = query;
+    this.aiButton?.setAttribute('title', '停止 AI 检索 / Stop AI search');
+    this.showAiStatus('AI 正在理解描述… / Understanding the description…');
+    try {
+      const keywords = await aiExpandQuery(config, query, {
+        signal: controller.signal,
+      });
+      if (
+        this.closed ||
+        request !== this.aiRequest ||
+        controller.signal.aborted
+      )
+        return;
+      this.aiKeywords = keywords;
+      this.aiQuery = query;
+      this.aiFailedQuery = '';
+      this.aiButton?.addClass('is-active');
+      this.aiButton?.setAttribute(
+        'title',
+        `AI: ${keywords.slice(0, 8).join(' · ')}`,
+      );
+      if (manual) new Notice(`AI 关键词 / Keywords: ${keywords.join(' · ')}`);
+      // 同一查询必须重新跑一遍，否则会显示扩写前的结果。
+      // The same query must run again or the pre-expansion results stay visible.
+      this.request++;
+      this.lastQuery = '';
+      this.seen.clear();
+      this.lastResults = [];
+      this.refreshRequested = false;
+      this.inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+    } catch (error) {
+      if (isAiAborted(error)) {
+        if (!this.closed && request === this.aiRequest) this.hideAiStatus();
+        return;
+      }
+      if (this.closed || request !== this.aiRequest) return;
+      this.aiFailedQuery = query;
+      this.aiButton?.removeClass('is-active');
+      this.hideAiStatus();
+      logger.error('[Iconize] AI semantic search failed:', undefined, error);
+      if (manual)
+        new Notice(
+          `AI 检索失败 / AI search failed: ${
+            error instanceof Error ? error.message.slice(0, 160) : ''
+          }`,
+        );
+    } finally {
+      if (this.aiController === controller) {
+        this.aiController = null;
+        this.aiBusy = false;
+        this.aiPendingQuery = '';
+        this.hideAiStatus();
+        if (!this.aiKeywords.length)
+          this.aiButton?.setAttribute(
+            'title',
+            'AI 语义检索 / AI semantic search',
+          );
+      }
+    }
+  }
+
+  /** 显式停止 / Explicit stop for the current AI request. */
+  private stopAiSearch(): void {
+    if (!this.aiBusy) return;
+    this.aiController?.abort();
+    this.aiController = null;
+    this.aiBusy = false;
+    this.aiRequest++;
+    this.aiPendingQuery = '';
+    this.hideAiStatus();
+    this.aiButton?.removeClass('is-active');
+    this.aiButton?.setAttribute('title', 'AI 语义检索 / AI semantic search');
+    new Notice('AI 检索已停止 / AI search stopped');
+  }
+
+  private showAiStatus(message: string): void {
+    if (!this.aiStatusEl) return;
+    this.aiStatusEl.hidden = false;
+    this.aiStatusTextEl?.setText(message);
+  }
+
+  private hideAiStatus(): void {
+    if (this.aiStatusEl) this.aiStatusEl.hidden = true;
+  }
+
   async getSuggestions(query: string): Promise<Icon[]> {
     const request = ++this.request;
     // 让最新输入先到达，快速连续输入时旧查询无需遍历。 / Coalesce rapid input before scanning.
@@ -346,6 +564,18 @@ export default class IconsPickerModal extends SuggestModal<Icon> {
     const cancelled = () => this.closed || request !== this.request;
     if (cancelled()) return [];
 
+    // AI 查询按去除首尾空白后的值比较：输入框可能保留一个尾随空格。
+    // Compare AI queries after trimming: the input may keep a trailing space.
+    const aiQuery = query.trim();
+    if (aiQuery !== this.aiQuery && this.aiKeywords.length > 0) {
+      // 查询已改动，旧关键词不再对应当前输入。 / The query changed; old keywords no longer apply.
+      this.aiKeywords = [];
+      this.aiQuery = '';
+      this.aiButton?.removeClass('is-active');
+      this.aiButton?.setAttribute('title', 'AI 语义检索 / AI semantic search');
+    }
+    const aiActive =
+      this.aiKeywords.length > 0 && this.aiQuery === aiQuery && !!aiQuery;
     if (query !== this.lastQuery) {
       this.lastQuery = query;
       this.seen.clear();
@@ -411,11 +641,38 @@ export default class IconsPickerModal extends SuggestModal<Icon> {
         {
           packs: packFilter.size ? packFilter : undefined,
           fuzzy: this.fuzzySearch,
-          sortByRelevance: this.sortByRelevance,
+          // 语义检索必须按相关性排序，否则扩写后的关键词没有意义。
+          // Semantic search must rank by relevance or the expanded keywords mean nothing.
+          sortByRelevance: this.sortByRelevance || aiActive,
         },
       )),
     );
     if (cancelled()) return [];
+    if (aiActive) {
+      // 关键词按顺序合并：越靠前的关键词结果越靠前，原查询的直接命中已在最前。
+      // Merge keywords in order: earlier keywords rank first; direct query hits lead.
+      const perKeyword = Math.max(
+        16,
+        Math.ceil(this.limit / Math.max(1, this.aiKeywords.length)),
+      );
+      for (const keyword of this.aiKeywords) {
+        if (cancelled() || results.length >= this.limit) break;
+        results.push(
+          ...(await manager.searchIcons(
+            keyword,
+            perKeyword,
+            cancelled,
+            exclude,
+            {
+              packs: packFilter.size ? packFilter : undefined,
+              fuzzy: this.fuzzySearch,
+              sortByRelevance: true,
+            },
+          )),
+        );
+      }
+      if (cancelled()) return [];
+    }
     if (results.length < this.limit && allowEmoji) {
       for (const [unicode, name] of Object.entries(emoji.shortNames)) {
         if (excluded?.has(name)) continue;
@@ -426,7 +683,7 @@ export default class IconsPickerModal extends SuggestModal<Icon> {
     }
     const unique = [
       ...new Map(results.map((item) => [item.displayName, item])).values(),
-    ];
+    ].slice(0, this.limit);
     if (refreshing && !unique.length) {
       new Notice('没有更多图标了 / No more icons');
       this.refreshRequested = false;

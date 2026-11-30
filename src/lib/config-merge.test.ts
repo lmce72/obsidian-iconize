@@ -5,6 +5,7 @@ import {
   mergeConfig,
   stampConfigChanges,
   parseConfig,
+  parseConfigLenient,
 } from './config-merge';
 
 describe('configuration validation', () => {
@@ -21,6 +22,64 @@ describe('configuration validation', () => {
       ).toThrow('Invalid icon record: Bad.md');
     },
   );
+});
+
+describe('legacy AI key cleanup', () => {
+  it('never merges old key fields back from disk', () => {
+    const remote = {
+      settings: { aiApiKey: 'sk-secret', aiSecretId: 'entry-id' },
+    };
+    const merged = mergeConfig({ settings: {} }, { settings: {} }, remote);
+    expect((merged.settings as ConfigData).aiApiKey).toBeUndefined();
+    expect((merged.settings as ConfigData).aiSecretId).toBeUndefined();
+  });
+});
+
+describe('AI configuration validation', () => {
+  it('accepts a complete AI setting block', () => {
+    const parsed = parseConfig(
+      JSON.stringify({
+        settings: {
+          aiApiUrl: 'https://api.example/v1',
+          aiModel: 'model',
+          aiCatalogLimit: 1500,
+          aiDeferredFolders: ['Archive'],
+        },
+      }),
+    );
+    expect(parsed.settings).toMatchObject({
+      aiCatalogLimit: 1500,
+      aiDeferredFolders: ['Archive'],
+    });
+  });
+
+  it.each([
+    { aiDeferredFolders: [42] },
+    { aiCatalogLimit: 199 },
+    { aiCatalogLimit: 2501 },
+    { aiCatalogLimit: 1.5 },
+  ])('rejects an invalid AI field: %j', (settings) => {
+    expect(() => parseConfig(JSON.stringify({ settings }))).toThrow(
+      /Invalid setting|AI catalog limit/,
+    );
+  });
+
+  it('resets invalid AI fields during lenient recovery', () => {
+    const result = parseConfigLenient(
+      JSON.stringify({
+        settings: {
+          aiDeferredFolders: ['Archive', 42],
+          aiCatalogLimit: 9000,
+        },
+      }),
+    );
+    expect(result.data.settings as ConfigData).toMatchObject({
+      aiDeferredFolders: ['Archive'],
+      aiCatalogLimit: 1500,
+    });
+    expect(result.warnings.join(' ')).toContain('待处理文件夹');
+    expect(result.warnings.join(' ')).toContain('AI 图标数量上限');
+  });
 });
 
 const base: ConfigData = {

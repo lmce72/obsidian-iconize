@@ -22,6 +22,7 @@ import IconIdentifierSetting from './iconIdentifier';
 import DebugMode from './debugMode';
 import UseInternalPlugins from './useInternalPlugins';
 import IconConversionSetting from './iconConversion';
+import AiAssistantSetting from './aiAssistant';
 import ConfigRecoveryModal from '@app/ui/config-recovery-modal';
 import { Setting } from 'obsidian';
 
@@ -29,6 +30,7 @@ export default class IconFolderSettings extends PluginSettingTab {
   private plugin: IconizePlugin;
   private page: 'main' | 'manager' = 'main';
   private managerPanel: IconPackManagerPanel | null = null;
+  private aiAssistant: AiAssistantSetting | null = null;
 
   constructor(app: App, plugin: IconizePlugin) {
     super(app, plugin);
@@ -61,6 +63,10 @@ export default class IconFolderSettings extends PluginSettingTab {
       positions.push({ element, top: element.scrollTop });
     this.managerPanel?.unmount();
     this.managerPanel = null;
+    // 设置页重建会丢弃按钮引用；在飞的 AI 请求必须同时停止。
+    // A rebuild drops the button references; in-flight AI requests must stop too.
+    this.aiAssistant?.dispose();
+    this.aiAssistant = null;
     containerEl.empty();
 
     if (this.page === 'manager') {
@@ -99,6 +105,12 @@ export default class IconFolderSettings extends PluginSettingTab {
           }),
       );
     new DebugMode(plugin, containerEl).display();
+
+    containerEl.createEl('h1', { text: 'AI 图标助手 / AI icon assistant' });
+    this.aiAssistant = new AiAssistantSetting(plugin, containerEl, () =>
+      this.display(),
+    );
+    this.aiAssistant.display();
 
     containerEl.createEl('h3', { text: 'Visibility of icons' });
     new ToggleIconInTabs(plugin, containerEl).display();

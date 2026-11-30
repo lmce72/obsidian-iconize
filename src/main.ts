@@ -2,6 +2,7 @@ import {
   Plugin,
   MenuItem,
   TFile,
+  TFolder,
   WorkspaceLeaf,
   requireApiVersion,
   MarkdownView,
@@ -78,6 +79,7 @@ import { findIconTags } from './lib/icon-tags';
 import IconConverterModal from './ui/icon-converter-modal';
 import IconEmbedFormatModal from './ui/icon-embed-format-modal';
 import IconsPickerModal from './ui/icons-picker-modal';
+import AiFolderIconsModal from './ui/ai-folder-icons-modal';
 import ConfigRecoveryModal from './ui/config-recovery-modal';
 import NotebookNavigatorIntegration from './integrations/notebook-navigator';
 // ===== PATCHED: 按需加载系统 / Lazy loading system =====
@@ -168,6 +170,8 @@ export default class IconizePlugin extends Plugin {
    * would replace the real config with defaults. Broken content becomes `recovered`: the
    * original is backed up, usable records/settings are kept, and saving is allowed.
    */
+  /** 2.16.0 开发期密钥字段是否已从配置清除，需立即保存落盘。 / Legacy key fields were scrubbed. */
+  private scrubbedLegacyAiKeyFields = false;
   private configLoadState: 'ok' | 'missing' | 'recovered' | 'failed' =
     'missing';
   private configLoadError = '';
@@ -258,12 +262,18 @@ export default class IconizePlugin extends Plugin {
   }
 
   private finishConfigInitialization(): void {
+    // 旧密钥字段的清除必须落盘，即便其它内容没有变化。
+    // Scrubbing legacy key fields must reach disk even when nothing else changed.
+    const scrubLegacyFields = this.scrubbedLegacyAiKeyFields;
+    this.scrubbedLegacyAiKeyFields = false;
     // Only an actual checkpoint merge needs writing; startup normalization is not an edit.
-    if (!this.configRecoveryPending)
+    if (!this.configRecoveryPending && !scrubLegacyFields)
       this._lastSavedConfig = JSON.stringify(this.data, null, 2);
+    else if (scrubLegacyFields) this._lastSavedConfig = null;
     this.configVersionBaseline = cloneConfig(this.data);
     this.initializing = false;
-    if (this.configRecoveryPending) void this.saveIconFolderData();
+    if (this.configRecoveryPending || scrubLegacyFields)
+      void this.saveIconFolderData();
   }
 
   private async initialize(): Promise<void> {
@@ -403,6 +413,11 @@ export default class IconizePlugin extends Plugin {
       name: '浏览图标 ID、标签与嵌入形式 / Browse icon IDs, tags and embed forms',
       callback: () =>
         new IconsPickerModal(this.app, this, '', undefined, false, true).open(),
+    });
+    this.addCommand({
+      id: 'ai-assign-folder-icons',
+      name: 'AI 自动设置文件夹图标 / AI-assign folder icons',
+      callback: () => new AiFolderIconsModal(this).open(),
     });
     this.addCommand({
       id: 'recover-configuration',
@@ -1623,6 +1638,54 @@ export default class IconizePlugin extends Plugin {
     }
   }
 
+  /**
+   * 批量写入文件夹图标 / Writes several folder icons in one save.
+   *
+   * 逐个调用 `addFolderIcon(..., false)` 会污染「最近使用」并触发多次写盘；批量应用
+   * 只保留最终结果，写盘一次，再刷新受影响的浏览器行。
+   * Calling `addFolderIcon(..., false)` for each entry would pollute "recently used" and
+   * write repeatedly; a batch keeps only the final data, saves once, then refreshes the
+   * affected explorer rows.
+   */
+  public async applyFolderIcons(
+    entries: ReadonlyArray<{ path: string; icon: string }>,
+  ): Promise<void> {
+    const unique = new Map<string, string>();
+    for (const entry of entries) {
+      const path = entry.path.trim();
+      const icon = entry.icon.trim();
+      // 生成结果返回前文件夹可能已被重命名或删除；不要写入孤立路径。
+      // The folder may have been renamed or deleted before the suggestion returned; never
+      // write an orphan path.
+      if (
+        path &&
+        icon &&
+        path !== 'settings' &&
+        path !== 'migrated' &&
+        this.app.vault.getAbstractFileByPath(path) instanceof TFolder
+      )
+        unique.set(path, icon);
+    }
+    if (unique.size === 0) return;
+
+    for (const [path, icon] of unique) {
+      // addFolderIcon 会把对象记录替换成字符串；先保存单图标颜色，否则批量换图标会
+      // 悄悄删掉用户设置的红色/蓝色等覆盖。
+      // addFolderIcon replaces an object record with a string; keep the per-icon color or a
+      // batch icon change would silently drop the user's color override.
+      const previous = this.data[path];
+      const color =
+        previous && typeof previous === 'object'
+          ? previous.iconColor
+          : undefined;
+      this.addFolderIcon(path, icon, false);
+      if (color) this.addIconColor(path, color, false);
+      delete this.getSettings().configRemovals?.[path];
+    }
+    await this.saveIconFolderData();
+    for (const path of unique.keys()) this._refreshFileExplorerIcon(path);
+  }
+
   removeFolderIcon(path: string, persist = true): void {
     if (!this.data[path]) {
       return;
@@ -2414,6 +2477,27 @@ export default class IconizePlugin extends Plugin {
       for (const [key, fallback] of Object.entries(DEFAULT_SETTINGS)) {
         if (settings[key] === undefined) settings[key] = cloneConfig(fallback);
       }
+      // 2.16.0 开发期曾把密钥写进配置；正式版密钥只存本机。清除字段与历史版本记录，
+      // 避免明文随 data.json 同步扩散。
+      // Early 2.16.0 builds stored the key in the config; released builds are device-local.
+      // Remove both the field and its version history so plaintext cannot sync.
+      const versions = settings.configItemVersions;
+      const versionRecord =
+        versions && typeof versions === 'object'
+          ? (versions as Record<string, unknown>)
+          : null;
+      const hadLegacyFields =
+        'aiApiKey' in settings ||
+        'aiSecretId' in settings ||
+        !!versionRecord?.['setting:aiApiKey'] ||
+        !!versionRecord?.['setting:aiSecretId'];
+      delete settings.aiApiKey;
+      delete settings.aiSecretId;
+      if (versionRecord) {
+        delete versionRecord['setting:aiApiKey'];
+        delete versionRecord['setting:aiSecretId'];
+      }
+      if (hadLegacyFields) this.scrubbedLegacyAiKeyFields = true;
     }
     this.configBaseline = cloneConfig(next);
     this.data = Object.assign(
